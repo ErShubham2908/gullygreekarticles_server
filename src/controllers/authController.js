@@ -1,3 +1,4 @@
+const { OAuth2Client } = require('google-auth-library');
 const User = require('../models/User');
 const { signToken, attachAuthCookie, clearAuthCookie } = require('../utils/jwt');
 
@@ -26,6 +27,7 @@ async function register(req, res, next) {
       name: String(name).trim(),
       email: normalizedEmail,
       passwordHash,
+      authProvider: 'local',
       role: safeRole,
       bio: bio ? String(bio).trim().slice(0, 300) : '',
     });
@@ -56,6 +58,12 @@ async function login(req, res, next) {
       return res.status(401).json({ message: 'Invalid email or password.' });
     }
 
+    if (!user.passwordHash && user.authProvider === 'google') {
+      return res.status(400).json({
+        message: 'This account uses Google Sign-In. Please click "Continue with Google".',
+      });
+    }
+
     const isMatch = await user.comparePassword(password);
     if (!isMatch) {
       return res.status(401).json({ message: 'Invalid email or password.' });
@@ -73,6 +81,77 @@ async function login(req, res, next) {
   }
 }
 
+async function googleLogin(req, res, next) {
+  try {
+    const { credential, role } = req.body || {};
+    if (!credential) {
+      return res.status(400).json({ message: 'Google credential token is required.' });
+    }
+
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    if (!clientId) {
+      return res.status(503).json({
+        message: 'Google Sign-In is not configured yet. Please set GOOGLE_CLIENT_ID on the server.',
+      });
+    }
+
+    const client = new OAuth2Client(clientId);
+    const ticket = await client.verifyIdToken({
+      idToken: credential,
+      audience: clientId,
+    });
+    const payload = ticket.getPayload();
+
+    if (!payload || !payload.email || !payload.email_verified) {
+      return res.status(401).json({ message: 'Unable to verify your Google account email.' });
+    }
+
+    const normalizedEmail = String(payload.email).trim().toLowerCase();
+    const googleId = payload.sub;
+    const displayName = payload.name || normalizedEmail.split('@')[0];
+    const avatar = payload.picture || null;
+
+    let user = await User.findOne({ $or: [{ googleId }, { email: normalizedEmail }] });
+
+    if (user) {
+      if (!user.isActive) {
+        return res.status(401).json({ message: 'This account has been deactivated.' });
+      }
+      let changed = false;
+      if (!user.googleId) {
+        user.googleId = googleId;
+        changed = true;
+      }
+      if (!user.avatar && avatar) {
+        user.avatar = avatar;
+        changed = true;
+      }
+      if (changed) await user.save();
+    } else {
+      const safeRole = role === 'superuser' ? 'superuser' : 'user';
+      user = await User.create({
+        name: displayName,
+        email: normalizedEmail,
+        googleId,
+        authProvider: 'google',
+        avatar,
+        role: safeRole,
+      });
+    }
+
+    const token = signToken(user);
+    attachAuthCookie(res, token);
+
+    return res.json({
+      token,
+      user: user.toSafeObject(),
+    });
+  } catch (err) {
+    console.error('Google Sign-In verification error:', err.message);
+    return res.status(401).json({ message: 'Invalid or expired Google sign-in token.' });
+  }
+}
+
 function logout(_req, res) {
   clearAuthCookie(res);
   return res.json({ message: 'Logged out successfully.' });
@@ -85,6 +164,7 @@ async function getMe(req, res) {
 module.exports = {
   register,
   login,
+  googleLogin,
   logout,
   getMe,
 };
