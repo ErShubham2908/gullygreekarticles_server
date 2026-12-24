@@ -14,6 +14,7 @@ const { uploadsDir } = require('./middleware/upload');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 
 const app = express();
+app.set('trust proxy', 1);
 
 const clientOrigin = process.env.CLIENT_URL || 'http://localhost:3000';
 const allowedOrigins = clientOrigin.split(',').map((s) => s.trim());
